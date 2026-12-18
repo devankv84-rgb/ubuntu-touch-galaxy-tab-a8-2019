@@ -1,11 +1,12 @@
-name: Build Ubuntu 24.04 ARM64 XFCE (gtowifi)
+name: Build Debian ARM64 XFCE (gtowifi)
 
 on:
   workflow_dispatch:
 
 env:
   ADAPTATION_TOOLS_BRANCH: main
-  UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/noble/release/ubuntu-base-24.04.5-base-arm64.tar.gz
+  DEBIAN_SUITE: bookworm
+  DEBIAN_MIRROR: http://deb.debian.org/debian
   DEFAULT_USER: ubuntu
   DEFAULT_PASS: ubuntu
 
@@ -25,6 +26,7 @@ jobs:
             bc bison build-essential ca-certificates cpio curl tar fakeroot \
             flex git kmod libelf-dev libssl-dev libtinfo5 lz4 python2 python3 \
             unzip wget xz-utils pahole libbpf-dev img2simg jq zstd e2fsprogs \
+            debootstrap debian-archive-keyring \
             qemu-user-static binfmt-support
 
       - name: Build Halium Kernel & Device Tarball
@@ -39,17 +41,15 @@ jobs:
           find out workdir -maxdepth 3 2>/dev/null || ls -la out/
           test -f ./out/device_gtowifi_usrmerge.tar.xz
 
-      - name: Build Ubuntu 24.04 ARM64 Rootfs with XFCE
+      - name: Build Debian ARM64 Rootfs with XFCE
         run: |
           set -euo pipefail
           mkdir -p rootfs images device_tmp
 
-          curl -fsSL "$UBUNTU_BASE_URL" -o ubuntu-base.tar.gz
-          gzip -t ubuntu-base.tar.gz
-          tar -tzf ubuntu-base.tar.gz | sed -n '1,5p'
-          sudo tar -xpf ubuntu-base.tar.gz -C rootfs
+          # Bootstrap minimal Debian ARM64 rootfs
+          sudo debootstrap --arch=arm64 --variant=minbase --foreign "$DEBIAN_SUITE" rootfs "$DEBIAN_MIRROR"
 
-          # Extract kernel modules & firmware from device tarball
+          # Copy kernel modules & firmware from device tarball
           sudo tar -xJf ./out/device_gtowifi_usrmerge.tar.xz -C device_tmp
           if [ -d device_tmp/system/lib/modules ]; then
             sudo mkdir -p rootfs/lib/modules
@@ -90,25 +90,38 @@ jobs:
           sudo mount -t proc /proc rootfs/proc
           sudo mount -t sysfs /sys rootfs/sys
 
-          # Install XFCE, onboard keyboard, systemd, networking, SSH, and create user
+          # Complete foreign debootstrap second stage
+          sudo chroot rootfs /debootstrap/debootstrap --second-stage
+
+          # Configure APT, XFCE, onboard keyboard, systemd, networking, SSH, and user
           sudo chroot rootfs /bin/bash -euo pipefail -c "
             export DEBIAN_FRONTEND=noninteractive
 
-            echo 'gtowifi-ubuntu' > /etc/hostname
+            echo 'gtowifi-debian' > /etc/hostname
             cat <<EOF > /etc/hosts
             127.0.0.1 localhost
-            127.0.1.1 gtowifi-ubuntu
+            127.0.1.1 gtowifi-debian
+            EOF
+
+            cat <<EOF > /etc/apt/sources.list
+            deb ${DEBIAN_MIRROR} ${DEBIAN_SUITE} main contrib non-free non-free-firmware
+            deb ${DEBIAN_MIRROR} ${DEBIAN_SUITE}-updates main contrib non-free non-free-firmware
+            deb http://security.debian.org/debian-security ${DEBIAN_SUITE}-security main contrib non-free non-free-firmware
             EOF
 
             apt-get update
             apt-get install -y --no-install-recommends \
               systemd systemd-sysv sudo dbus-x11 \
-              xfce4 xfce4-goodies lightdm lightdm-gtk-greeter \
+              xfce4 lightdm lightdm-gtk-greeter \
               onboard at-spi2-core \
               network-manager openssh-server iproute2 iputils-ping \
               xserver-xorg xserver-xorg-input-all
 
-            useradd -m -s /bin/bash -G sudo,video,audio,netdev,plugdev ${DEFAULT_USER}
+            if id -u ${DEFAULT_USER} >/dev/null 2>&1; then
+              usermod -aG sudo,video,audio,netdev,plugdev ${DEFAULT_USER}
+            else
+              useradd -m -s /bin/bash -G sudo,video,audio,netdev,plugdev ${DEFAULT_USER}
+            fi
             echo '${DEFAULT_USER}:${DEFAULT_PASS}' | chpasswd
 
             mkdir -p /etc/lightdm
@@ -169,8 +182,8 @@ jobs:
           cleanup_chroot
           trap - EXIT
 
-          # Build ext4 rootfs image (6G to fit XFCE + onboard comfortably)
-          truncate -s 6G images/ubuntu.img
+          # Build ext4 rootfs image (4G to keep Debian + XFCE lean; bump to 6G if needed)
+          truncate -s 4G images/ubuntu.img
           mkfs.ext4 -F -L ubuntu_root images/ubuntu.img
           sudo mount -o loop images/ubuntu.img /mnt
           sudo cp -a rootfs/. /mnt/
@@ -195,9 +208,10 @@ jobs:
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: gtowifi-ubuntu-xfce-images
+          name: gtowifi-debian-xfce-images
           path: |
             images/boot.img
             boot.img.tar
             images/ubuntu.img.zst
           retention-days: 7
+          
