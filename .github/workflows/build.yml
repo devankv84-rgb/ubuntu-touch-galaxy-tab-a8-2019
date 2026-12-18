@@ -1,57 +1,183 @@
-name: Build Ubuntu Touch
+name: Build Ubuntu 24.04 ARM64 XFCE (gtowifi)
 
 on:
   workflow_dispatch:
 
 env:
   ADAPTATION_TOOLS_BRANCH: main
-  
+  UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.1-base-arm64.tar.gz
+  DEFAULT_USER: ubuntu
+  DEFAULT_PASS: ubuntu
+
 jobs:
   build:
     runs-on: ubuntu-22.04
-    
+
     steps:
-       - name: Checkout
-         uses: actions/checkout@master
-         
+      - name: Checkout
+        uses: actions/checkout@v4
 
-       - name: Add Dependencies 
-         run: |
-            sudo apt update
-            sudo apt install -y --no-install-recommends bc bison build-essential ca-certificates cpio curl tar fakeroot flex git kmod libelf-dev libssl-dev libtinfo5 lz4 python2 python3 sudo unzip wget xz-utils pahole libbpf-dev img2simg jq sudo wget xz-utils zstd
-  
-       - name: Building 
-         run: |
-             git clone -b $ADAPTATION_TOOLS_BRANCH https://gitlab.com/hasajapathirana2011/halium-generic-adaptation-build-tools.git build
-             sudo chmod 644 overlay/system/etc/deviceinfo/devices/gtowifi.yaml
-             ls
-             ./build/build.sh
-             ./build/prepare-fake-ota.sh ./out/device_gtowifi_usrmerge.tar.xz ota
-             ./build/system-image-from-ota.sh ota/ubuntu_command images
-             mv images/rootfs.img images/ubuntu.img
-             ls -l images/
-             pwd
-             zstd --ultra -22 -T0 images/ubuntu.img
-             rm -f images/ubuntu.img
+      - name: Add Dependencies
+        run: |
+          sudo apt update
+          sudo apt install -y --no-install-recommends \
+            bc bison build-essential ca-certificates cpio curl tar fakeroot \
+            flex git kmod libelf-dev libssl-dev libtinfo5 lz4 python2 python3 \
+            unzip wget xz-utils pahole libbpf-dev img2simg jq zstd e2fsprogs \
+            qemu-user-static binfmt-support
 
-       - name: Patch boot.img 
-         run: |
-             mv images/boot.img images/temp.img
-             curl -L https://raw.githubusercontent.com/GalaxyA20s/A20s-Fix-Bootable-Image/refs/heads/main/fix_bootable_image.py -o fix_bootable_image.py
-             python3 fix_bootable_image.py images/temp.img images/boot.img
-             tar --format=ustar -cvf boot.img.tar images/boot.img
+      - name: Build Halium Kernel & Device Tarball
+        run: |
+          git clone -b "$ADAPTATION_TOOLS_BRANCH" https://gitlab.com/hasajapathirana2011/halium-generic-adaptation-build-tools.git build
+          sudo chmod 644 overlay/system/etc/deviceinfo/devices/gtowifi.yaml
+          ./build/build.sh
+          ls -lh out/
 
-                     
-       - name: Release recovery
-         uses: softprops/action-gh-release@v1
-         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-         with:
-          tag_name: ${{ github.run_id }}
-          name:  Ubuntu Touch Rootfs and Boot Image for gtowifi  
-          files: |
-           /home/runner/work/ubuntu-touch-galaxy-tab-a8-2019/ubuntu-touch-galaxy-tab-a8-2019/images/boot.img
-           /home/runner/work/ubuntu-touch-galaxy-tab-a8-2019/ubuntu-touch-galaxy-tab-a8-2019/boot.img.tar
-           /home/runner/work/ubuntu-touch-galaxy-tab-a8-2019/ubuntu-touch-galaxy-tab-a8-2019/images/ubuntu.img.zst
-  
-  
+      - name: Build Ubuntu 24.04 ARM64 Rootfs with XFCE
+        run: |
+          mkdir -p rootfs images device_tmp
+          curl -fsSL "$UBUNTU_BASE_URL" -o ubuntu-base.tar.gz
+          tar -tzf ubuntu-base.tar.gz | head -n 5
+          sudo tar -xpf ubuntu-base.tar.gz -C rootfs
+
+          # Copy kernel modules & firmware from device tarball
+          tar -xJf ./out/device_gtowifi_usrmerge.tar.xz -C device_tmp
+          if [ -d device_tmp/system/lib/modules ]; then
+            sudo mkdir -p rootfs/lib/modules
+            sudo cp -a device_tmp/system/lib/modules/* rootfs/lib/modules/
+          fi
+          if [ -d device_tmp/system/etc/firmware ]; then
+            sudo mkdir -p rootfs/lib/firmware
+            sudo cp -a device_tmp/system/etc/firmware/* rootfs/lib/firmware/
+          fi
+
+          # Prepare chroot environment for ARM64
+          sudo cp /usr/bin/qemu-aarch64-static rootfs/usr/bin/
+          sudo cp -L /etc/resolv.conf rootfs/etc/resolv.conf
+          sudo mount --bind /dev rootfs/dev
+          sudo mount --bind /dev/pts rootfs/dev/pts
+          sudo mount -t proc /proc rootfs/proc
+          sudo mount -t sysfs /sys rootfs/sys
+
+          # Install XFCE, onboard keyboard, systemd, networking, SSH, and create user
+          sudo chroot rootfs /bin/bash -c "
+            set -e
+            export DEBIAN_FRONTEND=noninteractive
+
+            echo 'gtowifi-ubuntu' > /etc/hostname
+            cat <<EOF > /etc/hosts
+            127.0.0.1 localhost
+            127.0.1.1 gtowifi-ubuntu
+            EOF
+
+            apt-get update
+            apt-get install -y --no-install-recommends \
+              systemd systemd-sysv sudo dbus-x11 \
+              xfce4 xfce4-goodies lightdm lightdm-gtk-greeter \
+              onboard at-spi2-core \
+              network-manager openssh-server iproute2 iputils-ping \
+              xserver-xorg xserver-xorg-input-all
+
+            # Create default sudo user
+            useradd -m -s /bin/bash -G sudo,video,audio,netdev,plugdev ${DEFAULT_USER}
+            echo '${DEFAULT_USER}:${DEFAULT_PASS}' | chpasswd
+
+            # Enable onboard on-screen keyboard on LightDM login screen
+            mkdir -p /etc/lightdm
+            cat <<EOF > /etc/lightdm/lightdm-gtk-greeter.conf
+            [greeter]
+            keyboard=onboard
+            font-name=Sans 12
+            icon-theme-name=Adwaita
+            EOF
+
+            # Autostart onboard inside XFCE session
+            mkdir -p /home/${DEFAULT_USER}/.config/autostart
+            cat <<EOF > /home/${DEFAULT_USER}/.config/autostart/onboard.desktop
+            [Desktop Entry]
+            Type=Application
+            Name=Onboard
+            Exec=onboard
+            Hidden=false
+            NoDisplay=false
+            X-GNOME-Autostart-enabled=true
+            EOF
+
+            # Touch-friendly XFCE scaling (2x window scaling, larger DPI, larger panel)
+            mkdir -p /home/${DEFAULT_USER}/.config/xfce4/xfconf/xfce-perchannel-xml
+            cat <<EOF > /home/${DEFAULT_USER}/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>
+            <channel name=\"xsettings\" version=\"1.0\">
+              <property name=\"Gdk\" type=\"empty\">
+                <property name=\"WindowScalingFactor\" type=\"int\" value=\"2\"/>
+              </property>
+              <property name=\"Xft\" type=\"empty\">
+                <property name=\"DPI\" type=\"int\" value=\"144\"/>
+              </property>
+            </channel>
+            EOF
+
+            cat <<EOF > /home/${DEFAULT_USER}/.config/xfce4/xfconf/xfce-perchannel-xml/xfce4-panel.xml
+            <?xml version=\"1.0\" encoding=\"UTF-8\"?>
+            <channel name=\"xfce4-panel\" version=\"1.0\">
+              <property name=\"panels\" type=\"array\">
+                <value type=\"int\" value=\"1\"/>
+                <property name=\"panel-1\" type=\"empty\">
+                  <property name=\"size\" type=\"uint\" value=\"48\"/>
+                  <property name=\"icon-size\" type=\"uint\" value=\"32\"/>
+                </property>
+              </property>
+            </channel>
+            EOF
+
+            # Fix ownership for default user configs
+            chown -R ${DEFAULT_USER}:${DEFAULT_USER} /home/${DEFAULT_USER}/.config
+
+            # Enable services
+            systemctl enable lightdm
+            systemctl enable NetworkManager
+            systemctl enable ssh
+
+            # Cleanup apt cache to reduce image size
+            apt-get clean
+            rm -rf /var/lib/apt/lists/*
+          "
+
+          # Unmount chroot binds and remove qemu binary
+          sudo umount -lf rootfs/dev/pts
+          sudo umount -lf rootfs/dev
+          sudo umount -lf rootfs/proc
+          sudo umount -lf rootfs/sys
+          sudo rm -f rootfs/usr/bin/qemu-aarch64-static
+
+          # Copy boot.img if generated inside out/
+          cp out/boot.img images/boot.img || true
+
+          # Build ext4 rootfs image (6G to fit XFCE comfortably)
+          truncate -s 6G images/ubuntu.img
+          mkfs.ext4 -F -L ubuntu_root images/ubuntu.img
+          sudo mount -o loop images/ubuntu.img /mnt
+          sudo cp -a rootfs/. /mnt/
+          sudo umount /mnt
+
+          e2fsck -n images/ubuntu.img
+          zstd -19 -T0 images/ubuntu.img
+          rm -f images/ubuntu.img
+
+      - name: Patch boot.img
+        run: |
+          mv images/boot.img images/temp.img
+          curl -fsSL https://raw.githubusercontent.com/GalaxyA20s/A20s-Fix-Bootable-Image/refs/heads/main/fix_bootable_image.py -o fix_bootable_image.py
+          python3 fix_bootable_image.py images/temp.img images/boot.img
+          tar --format=ustar -cvf boot.img.tar -C images boot.img
+          tar -tf boot.img.tar
+
+      - name: Upload Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: gtowifi-ubuntu-xfce-images
+          path: |
+            images/boot.img
+            boot.img.tar
+            images/ubuntu.img.zst
+          retention-days: 7
