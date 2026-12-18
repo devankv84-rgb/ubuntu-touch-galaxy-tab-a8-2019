@@ -45,7 +45,8 @@ jobs:
           mkdir -p rootfs images device_tmp
 
           curl -fsSL "$UBUNTU_BASE_URL" -o ubuntu-base.tar.gz
-          tar -tzf ubuntu-base.tar.gz | head -n 5
+          gzip -t ubuntu-base.tar.gz
+          tar -tzf ubuntu-base.tar.gz | sed -n '1,5p'
           sudo tar -xpf ubuntu-base.tar.gz -C rootfs
 
           # Extract kernel modules & firmware from device tarball
