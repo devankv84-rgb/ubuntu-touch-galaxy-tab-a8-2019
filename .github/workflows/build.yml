@@ -19,8 +19,9 @@ jobs:
 
       - name: Add Dependencies
         run: |
-          sudo apt update
-          sudo apt install -y --no-install-recommends \
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ca-certificates cpio curl tar fakeroot \
             flex git kmod libelf-dev libssl-dev libtinfo5 lz4 python2 python3 \
             unzip wget xz-utils pahole libbpf-dev img2simg jq zstd e2fsprogs \
@@ -28,20 +29,27 @@ jobs:
 
       - name: Build Halium Kernel & Device Tarball
         run: |
+          set -euo pipefail
           git clone -b "$ADAPTATION_TOOLS_BRANCH" https://gitlab.com/hasajapathirana2011/halium-generic-adaptation-build-tools.git build
+          test -f overlay/system/etc/deviceinfo/devices/gtowifi.yaml
           sudo chmod 644 overlay/system/etc/deviceinfo/devices/gtowifi.yaml
           ./build/build.sh
-          ls -lh out/
+
+          echo "=== Build outputs ==="
+          find out workdir -maxdepth 3 2>/dev/null || ls -la out/
+          test -f ./out/device_gtowifi_usrmerge.tar.xz
 
       - name: Build Ubuntu 24.04 ARM64 Rootfs with XFCE
         run: |
+          set -euo pipefail
           mkdir -p rootfs images device_tmp
+
           curl -fsSL "$UBUNTU_BASE_URL" -o ubuntu-base.tar.gz
           tar -tzf ubuntu-base.tar.gz | head -n 5
           sudo tar -xpf ubuntu-base.tar.gz -C rootfs
 
-          # Copy kernel modules & firmware from device tarball
-          tar -xJf ./out/device_gtowifi_usrmerge.tar.xz -C device_tmp
+          # Extract kernel modules & firmware from device tarball
+          sudo tar -xJf ./out/device_gtowifi_usrmerge.tar.xz -C device_tmp
           if [ -d device_tmp/system/lib/modules ]; then
             sudo mkdir -p rootfs/lib/modules
             sudo cp -a device_tmp/system/lib/modules/* rootfs/lib/modules/
@@ -50,6 +58,28 @@ jobs:
             sudo mkdir -p rootfs/lib/firmware
             sudo cp -a device_tmp/system/etc/firmware/* rootfs/lib/firmware/
           fi
+
+          # Automatic boot.img discovery (fail-fast if missing)
+          BOOT_IMG=""
+          if [ -f out/boot.img ]; then
+            BOOT_IMG="out/boot.img"
+          else
+            BOOT_IMG="$(find . -maxdepth 4 -name 'boot.img' ! -path './images/*' ! -path './rootfs/*' ! -path './device_tmp/*' | head -n 1 || true)"
+          fi
+          echo "Found boot image: ${BOOT_IMG:-none}"
+          test -n "$BOOT_IMG"
+          cp "$BOOT_IMG" images/boot.img
+
+          # Cleanup chroot mounts even if a command fails
+          cleanup_chroot() {
+            set +e
+            sudo umount -lf rootfs/dev/pts 2>/dev/null || true
+            sudo umount -lf rootfs/dev 2>/dev/null || true
+            sudo umount -lf rootfs/proc 2>/dev/null || true
+            sudo umount -lf rootfs/sys 2>/dev/null || true
+            sudo rm -f rootfs/usr/bin/qemu-aarch64-static
+          }
+          trap cleanup_chroot EXIT
 
           # Prepare chroot environment for ARM64
           sudo cp /usr/bin/qemu-aarch64-static rootfs/usr/bin/
@@ -60,8 +90,7 @@ jobs:
           sudo mount -t sysfs /sys rootfs/sys
 
           # Install XFCE, onboard keyboard, systemd, networking, SSH, and create user
-          sudo chroot rootfs /bin/bash -c "
-            set -e
+          sudo chroot rootfs /bin/bash -euo pipefail -c "
             export DEBIAN_FRONTEND=noninteractive
 
             echo 'gtowifi-ubuntu' > /etc/hostname
@@ -78,11 +107,9 @@ jobs:
               network-manager openssh-server iproute2 iputils-ping \
               xserver-xorg xserver-xorg-input-all
 
-            # Create default sudo user
             useradd -m -s /bin/bash -G sudo,video,audio,netdev,plugdev ${DEFAULT_USER}
             echo '${DEFAULT_USER}:${DEFAULT_PASS}' | chpasswd
 
-            # Enable onboard on-screen keyboard on LightDM login screen
             mkdir -p /etc/lightdm
             cat <<EOF > /etc/lightdm/lightdm-gtk-greeter.conf
             [greeter]
@@ -91,7 +118,6 @@ jobs:
             icon-theme-name=Adwaita
             EOF
 
-            # Autostart onboard inside XFCE session
             mkdir -p /home/${DEFAULT_USER}/.config/autostart
             cat <<EOF > /home/${DEFAULT_USER}/.config/autostart/onboard.desktop
             [Desktop Entry]
@@ -103,7 +129,6 @@ jobs:
             X-GNOME-Autostart-enabled=true
             EOF
 
-            # Touch-friendly XFCE scaling (2x window scaling, larger DPI, larger panel)
             mkdir -p /home/${DEFAULT_USER}/.config/xfce4/xfconf/xfce-perchannel-xml
             cat <<EOF > /home/${DEFAULT_USER}/.config/xfce4/xfconf/xfce-perchannel-xml/xsettings.xml
             <?xml version=\"1.0\" encoding=\"UTF-8\"?>
@@ -130,30 +155,20 @@ jobs:
             </channel>
             EOF
 
-            # Fix ownership for default user configs
             chown -R ${DEFAULT_USER}:${DEFAULT_USER} /home/${DEFAULT_USER}/.config
 
-            # Enable services
             systemctl enable lightdm
             systemctl enable NetworkManager
             systemctl enable ssh
 
-            # Cleanup apt cache to reduce image size
             apt-get clean
             rm -rf /var/lib/apt/lists/*
           "
 
-          # Unmount chroot binds and remove qemu binary
-          sudo umount -lf rootfs/dev/pts
-          sudo umount -lf rootfs/dev
-          sudo umount -lf rootfs/proc
-          sudo umount -lf rootfs/sys
-          sudo rm -f rootfs/usr/bin/qemu-aarch64-static
+          cleanup_chroot
+          trap - EXIT
 
-          # Copy boot.img if generated inside out/
-          cp out/boot.img images/boot.img || true
-
-          # Build ext4 rootfs image (6G to fit XFCE comfortably)
+          # Build ext4 rootfs image (6G to fit XFCE + onboard comfortably)
           truncate -s 6G images/ubuntu.img
           mkfs.ext4 -F -L ubuntu_root images/ubuntu.img
           sudo mount -o loop images/ubuntu.img /mnt
@@ -163,14 +178,18 @@ jobs:
           e2fsck -n images/ubuntu.img
           zstd -19 -T0 images/ubuntu.img
           rm -f images/ubuntu.img
+          test -s images/ubuntu.img.zst
 
       - name: Patch boot.img
         run: |
+          set -euo pipefail
+          test -s images/boot.img
           mv images/boot.img images/temp.img
           curl -fsSL https://raw.githubusercontent.com/GalaxyA20s/A20s-Fix-Bootable-Image/refs/heads/main/fix_bootable_image.py -o fix_bootable_image.py
           python3 fix_bootable_image.py images/temp.img images/boot.img
+          test -s images/boot.img
           tar --format=ustar -cvf boot.img.tar -C images boot.img
-          tar -tf boot.img.tar
+          tar -tf boot.img.tar | grep -qx 'boot.img'
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
