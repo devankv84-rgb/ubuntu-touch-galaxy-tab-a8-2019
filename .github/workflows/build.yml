@@ -5,7 +5,7 @@ on:
 
 env:
   ADAPTATION_TOOLS_BRANCH: main
-  UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/24.04/release/ubuntu-base-24.04.1-base-arm64.tar.gz
+  UBUNTU_BASE_URL: https://cdimage.ubuntu.com/ubuntu-base/releases/noble/release/ubuntu-base-24.04.5-base-arm64.tar.gz
   DEFAULT_USER: ubuntu
   DEFAULT_PASS: ubuntu
 
